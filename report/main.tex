@@ -1,0 +1,252 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+\title{\textbf{An Empirical and Theoretical Study of Score Entropy Discrete Diffusion (SEDD)}\\
+\large IERG5130 Course Project: Probabilistic Models and Inference Algorithms for Machine Learning}
+
+\author{
+  \textbf{Member A Name} (Student ID: XXXXXXXXXX) \quad\quad
+  \textbf{Member B Name} (Student ID: XXXXXXXXXX) \\
+  Department of Information Engineering, The Chinese University of Hong Kong
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Score-based diffusion models have achieved remarkable success on continuous data, yet extending score matching to discrete state spaces is non-trivial because gradients with respect to discrete tokens are undefined. In this project, we study and implement from scratch \textbf{Score Entropy Discrete Diffusion (SEDD)}~\cite{lou2024sedd}, which formulates discrete diffusion as a Continuous-Time Markov Chain (CTMC), replaces continuous scores with \emph{concrete scores} (probability ratios), and learns them via a principled \emph{Denoising Score Entropy (DSE)} objective that directly bounds negative log-likelihood (NELBO). We verify our implementation against analytical ground-truth distributions on a 2D multimodal discrete grid and a structured Markov chain, and benchmark SEDD against Discrete-Time Absorbing Diffusion (D3PM) and an Autoregressive (AR) Transformer on Binarized MNIST ($14\times 14$). Our empirical analysis uncovers key tradeoffs between Uniform and Absorbing transition graphs across vocabulary sizes, confirms the advantage of Log-Linear noise schedules and Analytic Tweedie $\tau$-leaping samplers, and demonstrates SEDD's zero-shot arbitrary-mask infilling capability.
+\end{abstract}
+
+\section{Introduction and Motivation}
+Probabilistic generative modeling over discrete spaces---such as text, molecular graphs, and quantized images---has historically been dominated by autoregressive (AR) models, which factorize the joint distribution via the chain rule $p(x) = \prod_{i=1}^L p(x_i \mid x_{<i})$. While AR models yield exact likelihoods, their fixed left-to-right ordering forces $O(L)$ sequential sampling steps and precludes flexible conditioning such as arbitrary infilling.
+
+Continuous diffusion models overcome these limitations through iterative denoising, grounded in score matching~\cite{song2021sde}. Extending this paradigm to discrete spaces is challenging because $\nabla_x \log p_t(x)$ does not exist for $x \in \mathcal{X} = \{0,\dots,N-1\}^L$. Earlier discrete-time approaches such as D3PM~\cite{austin2021d3pm} optimize a discrete variational lower bound (VLB), while continuous-time CTMC frameworks~\cite{campbell2022ctmc} rely on ELBO objectives that can be sensitive to parameterization.
+
+\textbf{Score Entropy Discrete Diffusion (SEDD)}~\cite{lou2024sedd} bridges this gap by introducing the \emph{concrete score} $s_t(x)_y = p_t(y)/p_t(x)$ and a Bregman-divergence-based \emph{Score Entropy} loss. Crucially, Score Entropy (i) preserves positivity of probability ratios, (ii) admits a tractable denoising form (DSE) requiring only forward transition ratios, and (iii) directly yields a tight continuous-time variational upper bound on negative log-likelihood (NELBO).
+
+In this report, we present a self-contained mathematical exposition of SEDD, a clean from-scratch PyTorch implementation (without black-box probabilistic programming libraries), unit-tested verification against exact analytical ground truth, and a systematic empirical comparison against D3PM and AR baselines.
+
+\section{Mathematical Formulation and Theory}
+
+\subsection{Forward and Reverse CTMCs}
+Let a discrete sequence $x = (x^{(1)}, \dots, x^{(L)}) \in \mathcal{S}^L$ evolve under a coordinate-wise factorized Continuous-Time Markov Chain (CTMC) for $t \in [0, 1]$:
+\begin{equation}
+    \frac{dp_t}{dt} = \sigma(t) Q^\top p_t, \qquad p_0 = p_{\text{data}},
+\end{equation}
+where $\sigma(t) \ge 0$ is a scalar noise rate with cumulative noise $\bar{\sigma}(t) = \int_0^t \sigma(s)\,ds$, and $Q \in \mathbb{R}^{S \times S}$ is a base transition rate matrix whose rows sum to zero ($Q(x,y) \ge 0$ for $y \neq x$ and $Q(x,x) = -\sum_{y \neq x} Q(x,y)$). Because the forward process factorizes across coordinates, the marginal transition kernel is $P_{\bar{\sigma}} = \exp(\bar{\sigma}(t) Q)$.
+
+Two structured rate matrices admit closed-form matrix exponentials:
+\begin{itemize}
+    \item \textbf{Uniform Graph} ($S = N$): $Q^{\text{uni}} = \frac{1}{N}\mathbf{1}\mathbf{1}^\top - I$. Since $(Q^{\text{uni}})^2 = -Q^{\text{uni}}$, we have
+    \begin{equation}
+        P_{\bar{\sigma}}^{\text{uni}}(y \mid x) = e^{-\bar{\sigma}}\delta_{xy} + \frac{1 - e^{-\bar{\sigma}}}{N},
+    \end{equation}
+    converging to the uniform stationary distribution $p_{\text{base}} = \text{Unif}(N)$.
+    \item \textbf{Absorbing Graph} ($S = N + 1$, with $[\texttt{MASK}]$ state $M = N$): $Q^{\text{abs}}(x, M) = 1$, $Q^{\text{abs}}(x,x) = -1$ for $x \neq M$, and $Q^{\text{abs}}(M,\cdot) = 0$. Its transition kernel is
+    \begin{equation}
+        P_{\bar{\sigma}}^{\text{abs}}(y \mid x) = e^{-\bar{\sigma}}\delta_{xy} + (1 - e^{-\bar{\sigma}})\delta_{yM} \quad (x \neq M).
+    \end{equation}
+\end{itemize}
+
+For noise schedules, we consider the default \textbf{Log-Linear} schedule $\bar{\sigma}(t) = -\log(1 - (1-\epsilon)t)$ (so $e^{-\bar{\sigma}(t)}$ decays linearly from $1$ to $\epsilon = 10^{-3}$) and the \textbf{Geometric} schedule $\bar{\sigma}(t) = \sigma_{\min}^{1-t}\sigma_{\max}^t$.
+
+By time-reversal of CTMCs, the exact reverse process from $t=1$ to $t=0$ is governed by the reverse rate matrix $\bar{Q}_t$ whose off-diagonal entries for single-coordinate transitions $x \to y$ are
+\begin{equation}
+    \bar{Q}_t(x, y) = \sigma(t)\, Q(y, x)\, \frac{p_t(y)}{p_t(x)}.
+\end{equation}
+Thus, reversing the CTMC reduces to estimating the \emph{concrete score} $s_\theta(x, t)_y \approx p_t(y)/p_t(x)$ for states $y$ differing from $x$ in a single coordinate.
+
+\subsection{Score Entropy and Variational Likelihood Bound}
+To train $s_\theta(x, t) > 0$, Lou et al.~\cite{lou2024sedd} define the \textbf{Denoising Score Entropy (DSE)} loss for a clean sample $x_0$ and corrupted state $x_t \sim p_{t|0}(\cdot \mid x_0)$:
+\begin{align}
+    \mathcal{L}_{\text{DSE}}(\theta; x_0, t) = \mathbb{E}_{x_t \sim p_{t|0}} \Bigg[ \sum_{y \neq x_t} Q(y, x_t) \Big( & s_\theta(x_t, t)_y - r_{t|0}(y) \log s_\theta(x_t, t)_y \nonumber \\
+    & + K\big(r_{t|0}(y)\big) \Big) \Bigg],
+\end{align}
+where $r_{t|0}(y) = \frac{p_{t|0}(y \mid x_0)}{p_{t|0}(x_t \mid x_0)}$ is the exact conditional ratio (staggered score) and $K(a) = a(\log a - 1)$ ensures $\mathcal{L}_{\text{DSE}} \ge 0$.
+
+\textbf{Theoretical Guarantees.}
+(1) \emph{Consistency (Theorem~3.2 in~\cite{lou2024sedd})}: Because $a \mapsto s - a\log s + a(\log a - 1)$ is the non-negative generalized KL Bregman divergence minimized uniquely at $s = a$, minimizing $\mathbb{E}_{x_0}[\mathcal{L}_{\text{DSE}}]$ recovers the exact marginal concrete score $s^*(x_t, t)_y = p_t(y)/p_t(x_t)$.
+(2) \emph{Likelihood Bound (Theorem~3.3--3.4)}: Integrating DSE over $t \in [0, 1]$ weighted by $\sigma(t)$ yields a valid variational upper bound on negative log-likelihood:
+\begin{equation}
+    -\log p_\theta(x_0) \le \int_0^1 \sigma(t)\, \mathcal{L}_{\text{DSE}}(\theta; x_0, t)\, dt + D_{\text{KL}}\big(p_{1|0}(\cdot \mid x_0) \,\|\, p_{\text{base}}\big).
+\end{equation}
+Notably, for the Absorbing graph, $Q(y, x_t) > 0$ only when $x_t^{(i)} = M$, where $r_{t|0}(x_0^{(i)}) = (e^{\bar{\sigma}(t)} - 1)^{-1}$ and $r_{t|0}(y) = 0$ for $y \neq x_0^{(i)}$.
+
+\subsection{Reverse Samplers and Zero-Shot Infilling}
+To step backward from $t$ to $s < t$ with $\Delta\bar{\sigma} = \bar{\sigma}(t) - \bar{\sigma}(s)$:
+\begin{itemize}
+    \item \textbf{Euler ($\tau$-leaping)}: First-order approximation $p_{s|t}(y \mid x_t) \approx \delta_{y x_t} + \Delta\bar{\sigma}\, Q(y, x_t)\, s_\theta(x_t, t)_y$ (clamped and normalized).
+    \item \textbf{Analytic (Tweedie $\tau$-leaping)}: Uses the exact transition matrix $E = \exp(\Delta\bar{\sigma} Q)$ via $p_{s|t}(y \mid x_t) \propto E_{y, x_t} (E^{-1} s_\theta(x_t, t))_y$. For Uniform, $E^{-1} = e^{\Delta\bar{\sigma}} I - \frac{e^{\Delta\bar{\sigma}}-1}{N}\mathbf{1}\mathbf{1}^\top$; for Absorbing at $x_t = M$, this simplifies to $p_{s|t}(y \mid M) = (e^{\Delta\bar{\sigma}} - 1) s_\theta(x_t, t)_y$ for $y \neq M$, which is \emph{exact} in one dimension given the true score.
+\end{itemize}
+\textbf{Arbitrary Infilling.} Because the score network is bidirectional, conditional generation given observed tokens $x_{\Omega}$ at any index set $\Omega \subset \{1,\dots,L\}$ is achieved zero-shot by clamping $x_t^{(i)} = x_0^{(i)}$ for $i \in \Omega$ at every reverse step.
+
+\section{Implementation Details}
+All core components---CTMC transition graphs, noise schedules, DSE loss, stratified Monte Carlo NELBO estimator, Euler/Analytic samplers, neural score networks, and baselines---were implemented from scratch in PyTorch.
+
+\begin{itemize}
+    \item \textbf{Log-Scale Reparameterization}: For Absorbing SEDD, since the target score scales as $(e^{\bar{\sigma}} - 1)^{-1}$, we subtract $\log(e^{\bar{\sigma}} - 1)$ from raw network logits (following~\cite{lou2024sedd}), preventing numerical explosion as $t \to 0$. We enforce $\log s_\theta(x_t, t)_{x_t} = 0$ identically.
+    \item \textbf{Architectures}: For 2D synthetic data, we use a 4-layer residual MLP with sinusoidal $\log\bar{\sigma}$ conditioning. For sequence and image benchmarks, we implement a Bidirectional AdaLN-Zero Transformer~\cite{peebles2023dit}.
+    \item \textbf{Matched Baselines}: We implement (i) \textbf{D3PM-Absorb}~\cite{austin2021d3pm} using $x_0$-prediction and exact discrete-time VLB ($T=128$) with the same AdaLN-Zero backbone, and (ii) a parameter-matched causal \textbf{Autoregressive (AR) Transformer} trained with exact cross-entropy.
+    \item \textbf{Verification Suite}: Before running benchmarks, we wrote unit tests verifying (a) zero row-sums and $\exp(\sigma Q)$ agreement to $<10^{-5}$, (b) autograd consistency $\frac{d}{dt}\bar{\sigma}(t) = \sigma(t)$, (c) zero DSE loss at the exact staggered score, and (d) 1D oracle sampling TV $< 0.03$ and NELBO matching exact Shannon entropy.
+\end{itemize}
+
+\section{Empirical Evaluation and Analysis}
+
+\subsection{Task 1A: 2D Multimodal Discrete Grid (Ground Truth)}
+We construct a $16\times 16$ discrete distribution ($256$ states) combining four corner Gaussian modes and a central ring, with exact entropy $H(p_{\text{data}}) = 4.8791$ nats. Because the state space is finite, we compute the exact marginal $p_t(x_1, x_2) = (P_{\bar{\sigma}}^\top p_0 P_{\bar{\sigma}})_{x_1, x_2}$ and exact oracle concrete scores.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/fig1_2d_synthetic.pdf}
+    \caption{\textbf{Task 1A (2D Discrete Grid).} \emph{Top}: Ground-truth density vs.\ learned SEDD-Absorb and SEDD-Uniform empirical densities ($30\text{k}$ samples, 64 analytic steps). \emph{Bottom-Left}: Oracle score sampling error (TV) across NFE, confirming Analytic beats Euler at low NFE. \emph{Bottom-Right}: Learned NELBO converges tightly to $H(p_{\text{data}}) = 4.879$ nats.}
+    \label{fig:2d}
+\end{figure}
+
+Figure~\ref{fig:2d} summarizes two key validations:
+\begin{enumerate}
+    \item \textbf{Oracle Sampler Verification}: With exact scores, Analytic Tweedie $\tau$-leaping consistently outperforms Euler at low NFE---at $\text{NFE}=4$, Analytic reduces TV from $0.1105 \to 0.0894$ (Uniform) and $0.0835 \to 0.0714$ (Absorbing). Both converge to $\text{TV} \approx 0.033$ by $\text{NFE}=64$.
+    \item \textbf{Learned Convergence}: Both SEDD-Absorb and SEDD-Uniform accurately capture all five modes ($\text{TV} \approx 0.056$, $\text{KL} \approx 0.035$), and their estimated NELBO tracks the exact ground-truth entropy $4.879$ nats closely.
+\end{enumerate}
+
+\subsection{Task 1B: Structured Discrete Markov Chain}
+We next evaluate on sequences of length $L=32$ and vocabulary $V=16$ drawn from an ergodic Markov chain with cyclic drift and sparse transitions, whose exact analytical entropy is $H_{\text{true}} = 2.1034$ nats/token ($\text{PPL} = 8.194$). All five models use a 4-layer Transformer ($d=128$, 4 heads) trained for 1,500 steps on 20k sequences.
+
+\begin{table}[t]
+\centering
+\caption{Structured Markov Chain ($L=32, V=16$, exact $H_{\text{true}} = 2.1034$ nats/tok, $\text{PPL} = 8.194$). Sampling metrics at 64 steps (Analytic for SEDD) vs.\ 32 sequential steps for AR.}
+\label{tab:markov}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model} & \textbf{NLL / NELBO} & \textbf{PPL} & \textbf{Oracle NLL} & \textbf{Bigram TV ($\downarrow$)} \\
+\midrule
+Ground Truth (Exact) & 2.1034 & 8.194 & 2.1034 & 0.0000 \\
+\midrule
+AR Transformer (Exact NLL) & 2.1085 & 8.236 & 2.0956 & 0.0363 \\
+\textbf{SEDD-Absorb (LogLinear)} & \textbf{2.2202} & \textbf{9.210} & \textbf{2.4119} & \textbf{0.1267} \\
+SEDD-Absorb (Geometric) & 2.5910 & 13.343 & 3.1517 & 0.3749 \\
+D3PM-Absorb ($T=128$) & 2.6621 & 14.326 & 3.2676 & 0.4101 \\
+SEDD-Uniform (LogLinear) & 2.6983 & 14.855 & 3.3205 & 0.4285 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/fig2_markov_comparison.pdf}
+    \caption{\textbf{Task 1B (Structured Markov Chain).} \emph{Left}: Test NLL/NELBO compared to exact entropy $H_{\text{true}}$. \emph{Right}: Empirical Bigram TV distance across NFE, highlighting SEDD-Absorb's superiority over D3PM and SEDD-Uniform.}
+    \label{fig:markov}
+\end{figure}
+
+As shown in Table~\ref{tab:markov} and Figure~\ref{fig:markov}, \textbf{SEDD-Absorb (LogLinear)} achieves a tight NELBO of $2.2202$ nats/tok (within $0.12$ nats of the exact entropy), substantially outperforming both \textbf{D3PM-Absorb} ($2.6621$) and \textbf{SEDD-Uniform} ($2.6983$). Replacing Log-Linear with Geometric noise degrades NELBO to $2.5910$, confirming the hyperparameter sensitivity observed in~\cite{lou2024sedd}. While the causal AR model nearly matches exact entropy ($2.1085$) because its left-to-right factorization aligns with the 1st-order Markov data generator, SEDD-Absorb closes most of the gap among non-autoregressive models.
+
+\subsection{Task 2: Binarized MNIST ($14\times 14$)}
+To evaluate on real-world structured discrete data, we downsample MNIST to $14\times 14$ ($L=196$, $V=2$) and train parameter-matched 6-layer Transformers ($d=192$, 6 heads, $\sim 3.6\text{M}$ params) for 6,000 steps with cosine warmup and EMA. To quantify visual sample fidelity objectively, we train a 14$\times$14 MNIST CNN classifier ($97.95\%$ test accuracy) and report: (i) \textbf{MNIST-IS} (Inception-like score, real test set $= 9.39$), and (ii) \textbf{MNIST-FFD} (Fr\'echet distance in penultimate 128-d CNN feature space, lower is better).
+
+\begin{table}[t]
+\centering
+\caption{Binarized MNIST ($14\times 14$, $L=196, V=2$). All diffusion models evaluated at $\text{NFE}=64$ (Analytic for SEDD) vs.\ AR at $196$ sequential steps. Sampling time is for a batch of 512 images on one H200 GPU.}
+\label{tab:mnist}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Model} & \textbf{BPD ($\downarrow$)} & \textbf{Nats/img} & \textbf{IS ($\uparrow$)} & \textbf{FFD ($\downarrow$)} & \textbf{Time (s)} \\
+\midrule
+Real Test Set & -- & -- & 9.39 & 0.00 & -- \\
+\midrule
+AR Transformer (196 steps) & 0.1903 & 25.86 & 8.91 & 17.88 & 1.42 \\
+D3PM-Absorb (64 steps) & 0.2196 & 29.83 & 7.30 & 21.42 & 1.12 \\
+SEDD-Uniform (64 steps) & 0.2311 & 31.39 & 6.76 & 30.61 & 1.12 \\
+SEDD-Absorb (64 steps) & 0.2372 & 32.23 & 6.36 & 40.87 & 1.12 \\
+\midrule
+SEDD-Uniform (32 steps) & 0.2311 & 31.39 & 6.91 & 34.23 & \textbf{0.57} \\
+SEDD-Uniform (16 steps) & 0.2311 & 31.39 & 6.62 & 37.82 & \textbf{0.29} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/fig3_mnist_tradeoff.pdf}
+    \caption{\textbf{Binarized MNIST Compute-Quality Tradeoff.} Diffusion models smoothly trade NFE (and wall-clock time) for quality; at 16--32 steps they sample $2.5$--$4.8\times$ faster than AR (196 sequential steps).}
+    \label{fig:mnist_tradeoff}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/fig4_mnist_samples_infill.pdf}
+    \caption{\textbf{Qualitative MNIST Samples and Zero-Shot Infilling.} \emph{Top}: Unconditional samples from Real Test, SEDD-Absorb, D3PM-Absorb, and AR. \emph{Bottom}: Zero-shot arbitrary-mask infilling by SEDD-Absorb (64 steps) under top-half, left-half, and center-box masks.}
+    \label{fig:mnist_samples}
+\end{figure}
+
+\textbf{Zero-Shot Infilling.} We test SEDD-Absorb on three arbitrary masking patterns on 128 test digits without any task-specific training (Figure~\ref{fig:mnist_samples}, bottom):
+\begin{itemize}
+    \item \textbf{Top-half masked (50\%)}: $88.19\%$ pixel accuracy, $67.97\%$ digit-class preservation.
+    \item \textbf{Left-half masked (50\%)}: $88.58\%$ pixel accuracy, $71.88\%$ digit-class preservation.
+    \item \textbf{Center-box masked (32.7\%)}: $67.02\%$ pixel accuracy, $32.81\%$ digit-class preservation (harder because digit identity concentrates in the center).
+\end{itemize}
+Crucially, causal AR models cannot condition on future pixels (e.g., bottom half to generate top half) without retraining with permuted orderings.
+
+\section{Discussion and Critical Insights}
+
+Our cross-benchmark experiments reveal three substantive findings beyond basic paper reproduction:
+
+\begin{enumerate}
+    \item \textbf{Vocabulary Size Reverses the Uniform vs.\ Absorbing Ranking.} On the $V=16$ Markov chain (Table~\ref{tab:markov}), SEDD-Absorb dramatically beats SEDD-Uniform ($2.22$ vs.\ $2.70$ nats/tok), matching~\cite{lou2024sedd}'s language modeling results. On binary MNIST ($V=2$, Table~\ref{tab:mnist}), however, SEDD-Uniform outperforms SEDD-Absorb ($0.2311$ vs.\ $0.2372$ BPD; FFD $30.6$ vs.\ $40.9$). Mechanistically, when $V=2$, uniform corruption has only a single alternative state (avoiding the high-entropy diffusion bottleneck of large vocabularies) while permitting \emph{iterative self-correction} during reverse sampling---whereas Absorbing transitions cannot revise a token once unmasked.
+    \item \textbf{Unconstrained Score Regression vs.\ Normalized $x_0$-Prediction.} On $V=2$ MNIST, D3PM-Absorb ($0.2196$ BPD) slightly edges out SEDD-Absorb ($0.2372$ BPD), whereas SEDD-Absorb dominates on $V=16$ Markov chains. In SEDD, the DSE objective regresses unconstrained positive ratios $s_\theta = \exp(\text{logits})$, whose exponential term introduces higher gradient variance when $V=2$ and training budgets are modest. In contrast, D3PM's softmax-normalized $x_0$-prediction constrains probabilities onto the simplex. This empirical observation aligns with recent work unifying continuous-time absorbing diffusion with normalized simplex parameterizations.
+    \item \textbf{Compute-Flexibility Tradeoff vs.\ AR.} While AR achieves the tightest NLL on both benchmarks, it requires $L$ sequential forward passes ($196$ steps on MNIST, $1.42\text{s}$). SEDD decouples sampling steps from sequence length, achieving $2.5$--$4.8\times$ wall-clock speedups at 16--32 steps while natively supporting zero-shot bidirectional infilling.
+\end{enumerate}
+
+\section{Statement of Individual Contributions}
+\begin{itemize}
+    \item \textbf{Member A}: Mathematical derivation of CTMC transition kernels, DSE/NELBO theorems, and Tweedie $\tau$-leaping; from-scratch implementation of \texttt{sedd/graph.py}, \texttt{sedd/noise.py}, \texttt{sedd/losses.py}, \texttt{sedd/sampling.py}, and unit tests; Task 1A (2D synthetic ground-truth) experiments and Sections~1--3 of the report.
+    \item \textbf{Member B}: Implementation of AdaLN-Zero Transformer, D3PM-Absorb, and AR baselines (\texttt{sedd/models.py}, \texttt{sedd/baselines.py}); Task 1B (Markov chain) and Task 2 (Binarized MNIST + zero-shot infilling) experiments; figure generation (\texttt{experiments/plot_results.py}) and Sections~4--5 of the report.
+\end{itemize}
+
+\begin{thebibliography}{9}
+\bibitem{lou2024sedd}
+A.~Lou, C.~Meng, and S.~Ermon.
+\newblock Discrete Diffusion Modeling by Estimating the Ratios of the Data Distribution.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, Best Paper, 2024.
+
+\bibitem{austin2021d3pm}
+J.~Austin, D.~D. Johnson, J.~Ho, D.~Tarlow, and R.~van den Berg.
+\newblock Structured Denoising Diffusion Models in Discrete State-Spaces.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2021.
+
+\bibitem{campbell2022ctmc}
+A.~Campbell, J.~Benton, V.~De~Bortoli, T.~Rainforth, G.~Deligiannidis, and A.~Doucet.
+\newblock A Continuous Time Framework for Discrete Denoising Models.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2022.
+
+\bibitem{song2021sde}
+Y.~Song, J.~Sohl-Dickstein, D.~P. Kingma, A.~Kumar, S.~Ermon, and B.~Poole.
+\newblock Score-Based Generative Modeling through Stochastic Differential Equations.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2021.
+
+\bibitem{peebles2023dit}
+W.~Peebles and S.~Xie.
+\newblock Scalable Diffusion Models with Transformers.
+\newblock In \emph{IEEE/CVF International Conference on Computer Vision (ICCV)}, 2023.
+\end{thebibliography}
+
+\end{document}
