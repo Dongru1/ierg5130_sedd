@@ -1,47 +1,50 @@
 # IERG5130 Course Project: Score Entropy Discrete Diffusion (SEDD)
 
-From-scratch PyTorch implementation and empirical study of **Score Entropy Discrete Diffusion Models** (*Discrete Diffusion Modeling by Estimating the Ratios of the Data Distribution*, Lou, Meng & Ermon, ICML 2024 Best Paper).
+PyTorch implementation and empirical study of **Score Entropy Discrete Diffusion** (*Discrete Diffusion Modeling by Estimating the Ratios of the Data Distribution*, Lou, Meng & Ermon, ICML 2024, [`arXiv:2310.16834`](https://arxiv.org/abs/2310.16834)).
 
-## Project Structure
+## Repository Layout
 
 ```
-ierg5130-sedd/
+ierg5130_sedd/
+├── requirements.txt
 ├── sedd/
 │   ├── __init__.py
-│   ├── graph.py          # CTMC transition graphs (Uniform & Absorbing)
-│   ├── noise.py          # Noise schedules (LogLinear & Geometric)
-│   ├── losses.py         # Denoising Score Entropy (DSE) & NELBO likelihood bound
-│   ├── sampling.py       # Euler & Analytic (Tweedie tau-leaping) samplers + Infilling
-│   ├── models.py         # MLPScoreNet & DiscreteDiffusionTransformer (AdaLN-Zero)
-│   └── baselines.py      # Autoregressive Transformer & D3PM baselines
+│   ├── graph.py          # Uniform and Absorbing CTMC transition graphs
+│   ├── noise.py          # Log-Linear and Geometric noise schedules
+│   ├── losses.py         # Denoising Score Entropy (DSE) and NELBO estimator
+│   ├── sampling.py       # Euler and Analytic Tweedie tau-leaping samplers + infilling
+│   ├── models.py         # Residual MLP and AdaLN-Zero bidirectional Transformer
+│   └── baselines.py      # Causal AR Transformer and D3PM-Absorb baselines
 ├── experiments/
-│   ├── exp1_synthetic.py # Ground-truth 2D discrete distribution & Markov chain verification
-│   ├── exp2_mnist.py     # Binarized MNIST benchmark (SEDD vs D3PM vs AR, ablations, infilling)
-│   └── plot_results.py   # Publication-quality matplotlib figures
+│   ├── exp1_synthetic.py # 2D multimodal grid, structured Markov chain, and vocabulary scaling
+│   ├── exp2_mnist.py     # Binarized 14x14 MNIST benchmark, ablations, and zero-shot infilling
+│   └── plot_results.py   # Figure generation script
 ├── tests/
-│   └── test_sedd_core.py # Mathematical & numerical unit tests
+│   └── test_sedd_core.py # Numerical verification tests
 ├── report/
-│   ├── main.tex          # 4-6 page technical report (LaTeX)
+│   ├── main.tex          # Technical report source (LaTeX)
+│   ├── main.pdf          # Compiled 6-page report
 │   └── figures/          # Generated PDF/PNG figures
-└── results/              # Experiment metrics (JSON) & logs
+└── results/              # Saved metrics (JSON) and sample grids (NPZ)
 ```
 
-## Quick Start
+## Usage
 
 ```bash
-# Run mathematical correctness tests
-python3 -m unittest discover -s tests -v
+pip install -r requirements.txt
 
-# Experiment 1: Synthetic Ground Truth (2D Discrete Multimodal + Higher-Order Markov Chain)
-python3 experiments/exp1_synthetic.py
+# Run numerical verification tests
+python -m unittest discover -s tests -v
 
-# Experiment 2: Real-world Binarized MNIST (SEDD-Absorb, SEDD-Uniform, D3PM, AR + Ablations)
-python3 experiments/exp2_mnist.py
+# Synthetic experiments (2D grid, structured Markov chain, vocabulary scaling)
+python experiments/exp1_synthetic.py
 
-# Generate all figures for the technical report
-python3 experiments/plot_results.py
+# Binarized 14x14 MNIST benchmark (downloads MNIST to ./data/mnist if not present)
+python experiments/exp2_mnist.py --data-dir ./data/mnist
+
+# Regenerate figures
+python experiments/plot_results.py
+
+# Build PDF report
+cd report && pdflatex -interaction=nonstopmode main.tex && pdflatex -interaction=nonstopmode main.tex
 ```
-
-## Shared Assets
-
-- MNIST dataset is stored in `/用户/mnist` (no duplicate copy in repo).

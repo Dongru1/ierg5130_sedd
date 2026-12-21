@@ -18,5 +18,10 @@ report/*.out
 report/*.synctex.gz
 report/*.toc
 
+# Data & Checkpoints
+data/
+results/checkpoints/
+results/partial_*.json
+
 # OS / Editor
 .DS_Store

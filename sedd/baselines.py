@@ -190,11 +190,19 @@ class D3PMAbsorbing(nn.Module):
         num_samples: int,
         steps: int | None = None,
         device: torch.device | str = "cpu",
+        cond_tokens: torch.Tensor | None = None,
+        cond_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Reverse absorbing D3PM sampling."""
+        """Reverse absorbing D3PM sampling with optional zero-shot arbitrary-mask infilling."""
         self.eval()
         device = torch.device(device)
         x = torch.full((num_samples, self.seq_len), self.mask_id, device=device, dtype=torch.long)
+
+        if cond_tokens is not None and cond_mask is not None:
+            cond_tokens = cond_tokens.to(device)
+            cond_mask = cond_mask.to(device).bool()
+            x = torch.where(cond_mask, cond_tokens, x)
+
         n_steps = steps if steps is not None else self.T
         ts = torch.linspace(self.T, 1, n_steps, device=device).round().long().clamp(1, self.T)
 
@@ -217,4 +225,7 @@ class D3PMAbsorbing(nn.Module):
 
             sampled = torch.multinomial(p_x0.reshape(-1, self.vocab_size), 1).reshape(num_samples, self.seq_len)
             x = torch.where(unmask, sampled, x)
+
+            if cond_tokens is not None and cond_mask is not None:
+                x = torch.where(cond_mask, cond_tokens, x)
         return x

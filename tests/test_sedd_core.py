@@ -6,6 +6,7 @@ import math
 import unittest
 import torch
 
+from sedd.baselines import D3PMAbsorbing
 from sedd.graph import AbsorbingGraph, UniformGraph
 from sedd.losses import estimate_nelbo
 from sedd.noise import GeometricNoise, LogLinearNoise
@@ -120,6 +121,63 @@ class TestSEDDCore(unittest.TestCase):
                 delta=0.12,
                 msg=f"Oracle NELBO ({nelbo:.4f}) far from H(p0) ({true_entropy:.4f}) for {graph.__class__.__name__}",
             )
+
+    def test_tweedie_exact_bayes_posterior(self):
+        """Verify Analytic Tweedie step matches exact Bayes posterior p_{s|t}(y | x_t)
+        = p_s(y) * P_{t|s}(x_t | y) / p_t(x_t) in 1D for both Uniform and Absorbing graphs.
+        """
+        N = 6
+        p0 = torch.tensor([0.35, 0.05, 0.25, 0.15, 0.12, 0.08])
+        sigma_s = 0.4
+        sigma_t = 1.1
+        dsigma = sigma_t - sigma_s
+
+        for graph in [UniformGraph(N), AbsorbingGraph(N)]:
+            S = graph.dim
+            p0_full = torch.zeros(S)
+            p0_full[:N] = p0
+            idx = torch.arange(S)
+            Ps = graph.transition(idx, torch.full((S,), sigma_s))  # (S, S)
+            Pt = graph.transition(idx, torch.full((S,), sigma_t))  # (S, S)
+            E = graph.transition(idx, torch.full((S,), dsigma))    # (S, S)
+
+            p_s = p0_full @ Ps  # (S,)
+            p_t = p0_full @ Pt  # (S,)
+
+            # Test every reachable x_t state (p_t(x_t) > 0)
+            xt = torch.arange(S)
+            # Exact concrete score s_t(x_t)_y = p_t(y) / p_t(x_t)
+            score = p_t.unsqueeze(0) / p_t.unsqueeze(1).clamp_min(1e-12)
+            analytic_post = graph.reverse_step_analytic(
+                xt, score, torch.full((S,), dsigma)
+            )
+            # Exact Bayes posterior: post[x_t, y] = p_s(y) * E[y, x_t] / p_t(x_t)
+            exact_post = (p_s.unsqueeze(0) * E.T) / p_t.unsqueeze(1).clamp_min(1e-12)
+            self.assertTrue(
+                torch.allclose(analytic_post, exact_post, atol=1e-5),
+                f"Tweedie posterior mismatch for {graph.__class__.__name__}: "
+                f"max_err={(analytic_post - exact_post).abs().max().item()}",
+            )
+
+    def test_infilling_clamping_invariant(self):
+        """Verify zero-shot infilling preserves all observed tokens for SEDD and D3PM."""
+        B, L, V = 8, 12, 4
+        cond_tokens = torch.randint(0, V, (B, L))
+        cond_mask = torch.zeros((B, L), dtype=torch.bool)
+        cond_mask[:, :6] = True
+        noise = LogLinearNoise(eps=1e-3)
+
+        for graph in [UniformGraph(V), AbsorbingGraph(V)]:
+            dummy_score = lambda xt, sb, d=graph.dim: torch.ones((*xt.shape, d), device=xt.device)
+            out = sample_sedd(
+                dummy_score, graph, noise, (B, L), steps=8, sampler="analytic",
+                cond_tokens=cond_tokens, cond_mask=cond_mask,
+            )
+            self.assertTrue(torch.equal(out[cond_mask], cond_tokens[cond_mask]))
+
+        d3pm = D3PMAbsorbing(seq_len=L, vocab_size=V, num_timesteps=16, d_model=32, n_heads=2, n_layers=1)
+        out_d3pm = d3pm.sample(B, steps=8, cond_tokens=cond_tokens, cond_mask=cond_mask)
+        self.assertTrue(torch.equal(out_d3pm[cond_mask], cond_tokens[cond_mask]))
 
 
 if __name__ == "__main__":
