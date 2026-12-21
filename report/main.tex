@@ -41,7 +41,7 @@ Continuous diffusion models address these limitations through iterative denoisin
 
 \textbf{Score Entropy Discrete Diffusion (SEDD)}~\cite{lou2024sedd} bridges discrete score matching and likelihood-based diffusion by parameterizing the \emph{concrete score}~\cite{meng2022concrete} $s_t(x)_y = p_t(y)/p_t(x)$ and minimizing a Bregman-divergence \emph{Score Entropy} loss. Score Entropy (i) naturally enforces positivity of probability ratios, (ii) admits a tractable denoising form (DSE) relying only on closed-form forward transition ratios, and (iii) yields a valid continuous-time variational upper bound on negative log-likelihood (NELBO).
 
-In this report, we present a self-contained exposition of SEDD~\cite{lou2024sedd}, describe our standalone PyTorch implementation and numerical verification checks, and report an empirical evaluation covering convergence, vocabulary-size scaling, noise-schedule and terminal-denoising sensitivity, wall-clock sampling tradeoffs, and cross-model zero-shot infilling.
+In this report, we present a self-contained exposition of SEDD~\cite{lou2024sedd}, describe our standalone PyTorch implementation and numerical verification checks, and report an empirical evaluation covering convergence, vocabulary-size scaling, noise-schedule and terminal-denoising sensitivity, wall-clock sampling tradeoffs, and cross-model zero-shot infilling. Our implementation and experimental results are publicly available at \url{https://github.com/Dongru1/ierg5130_sedd}.
 
 \section{Mathematical Formulation and Theory}
 
